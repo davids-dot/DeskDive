@@ -526,6 +526,17 @@ async fn single_escape_in_editing_leaves_the_cancel_to_the_overlay() {
     until_state(&control, SessionState::Terminated).await;
 }
 
+#[tokio::test]
+async fn escape_in_editing_without_a_visible_surface_still_pauses() {
+    let io = Arc::new(Harness::default());
+    io.invisible_surface.store(true, Ordering::Relaxed);
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Paused).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn double_escape_from_editing_terminates() {
     let io = Arc::new(Harness::default());

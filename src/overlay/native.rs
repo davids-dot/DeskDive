@@ -1205,11 +1205,7 @@ impl<S: Surfaces> Hud<S> {
                 self.renderer
                     .pill(state, layout, text, self.animation.phase())?,
             );
-            self.editor_caret = if *state == PillState::Editing {
-                self.renderer.editor_caret(layout, text)
-            } else {
-                None
-            };
+            self.editor_caret = self.renderer.caret;
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);

@@ -121,6 +121,8 @@ pub(super) struct Renderer {
     pub(super) fonts: FontSystem,
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
+    /// Editor caret rect from the last `pill` render (pill-local pixels).
+    pub(super) caret: Option<Rect>,
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -320,6 +322,7 @@ impl Renderer {
             fonts: font_system(),
             cache: SwashCache::new(),
             displays: vec![],
+            caret: None,
         }
     }
 
@@ -669,44 +672,6 @@ impl Renderer {
         Ok(canvas)
     }
 
-    /// Rendered caret rect inside the editor (pill-local pixels, top-left
-    /// origin). Mirrors the caret drawn by `pill` so the IME candidate
-    /// window can anchor to it.
-    pub(super) fn editor_caret(&mut self, layout: &PillLayout, command: &str) -> Option<Rect> {
-        let r = layout.editor?;
-        let s = layout.scale;
-        let caret_x = if command.is_empty() {
-            r.x
-        } else {
-            let size = 14. * s;
-            let mut buffer = Buffer::new_empty(Metrics::new(size, r.height as f32));
-            buffer.set_size(Some(r.width as f32), Some(r.height as f32));
-            buffer.set_wrap(Wrap::None);
-            let limit = EllipsizeHeightLimit::Lines(1);
-            buffer.set_ellipsize(Ellipsize::Start(limit));
-            buffer.set_text(
-                command.lines().next().unwrap_or_default(),
-                &Attrs::new().weight(Weight::NORMAL),
-                Shaping::Advanced,
-                Some(Align::Left),
-            );
-            buffer.shape_until_scroll(&mut self.fonts, false);
-            let width = buffer
-                .layout_runs()
-                .next()
-                .map_or(0, |run| run.line_w.ceil() as i32);
-            r.x + width.min(r.width as i32)
-        };
-        let height = (18. * s).round() as u32;
-        let y = (layout.bounds.height as f32 / 2. - 9. * s).round() as i32;
-        Some(Rect {
-            x: caret_x,
-            y,
-            width: (1.5 * s).round().max(1.) as u32,
-            height,
-        })
-    }
-
     pub(super) fn pill(
         &mut self,
         state: &PillState,
@@ -715,6 +680,7 @@ impl Renderer {
         phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
+        self.caret = None;
         let s = layout.scale;
         let px = |n: f32| (s * n).round() as u32;
         let c = I18nCatalog::new(layout.locale);
@@ -871,6 +837,12 @@ impl Renderer {
                     {
                         p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
                     }
+                    self.caret = Some(Rect {
+                        x: caret,
+                        y: (y - 9. * s).round() as i32,
+                        width: (1.5 * s).round().max(1.) as u32,
+                        height: (18. * s).round() as u32,
+                    });
                 } else {
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2.);
                 }
@@ -1474,9 +1446,15 @@ mod tests {
             &mut renderer.fonts,
         );
         let editor = layout.editor.unwrap();
-        let empty = renderer.editor_caret(&layout, "").unwrap();
+        renderer
+            .pill(&PillState::Editing, &layout, "", None)
+            .unwrap();
+        let empty = renderer.caret.unwrap();
         assert_eq!(empty.x, editor.x);
-        let typed = renderer.editor_caret(&layout, "你好").unwrap();
+        renderer
+            .pill(&PillState::Editing, &layout, "你好", None)
+            .unwrap();
+        let typed = renderer.caret.unwrap();
         assert!(typed.x > empty.x);
         assert!(typed.x <= editor.x + editor.width as i32);
         assert!(typed.y >= editor.y);

@@ -703,10 +703,10 @@ impl Owner {
                     return;
                 }
                 self.last_escape = Some(event);
-                // While the local editor is focused the overlay owns a single
-                // Escape: it cancels a composition first and only then emits
-                // CancelEdit. Double-Escape above still terminates.
-                if self.status.state == Editing {
+                // With a visible HUD the overlay owns Escape in Editing: it
+                // cancels a composition first and only then emits CancelEdit.
+                // Without one (headless/Noop), fall through and pause as before.
+                if self.status.state == Editing && self.overlay.is_visible_surface() {
                     return;
                 }
                 if !matches!(self.status.state, Paused | Terminated) {
