@@ -813,13 +813,12 @@ impl Windows {
         };
         match caret {
             Some(r) => {
-                let frame: CGRect = unsafe { msg!(view, c"frame", CGRect) };
                 let (dx, dy) = placement.viewport.crop_offset;
                 let x = (r.x - dx) as f64 / placement.scale;
                 let y_top = (r.y - dy) as f64 / placement.scale;
                 let height = r.height as f64 / placement.scale;
                 // AppKit coordinates are bottom-left; `r` is top-left pixels.
-                let y_from_bottom = frame.size.height - y_top - height;
+                let y_from_bottom = placement.bounds.size.height - y_top - height;
                 unsafe {
                     dd_input_view_set_caret(view, true, x, y_from_bottom, height);
                 }
