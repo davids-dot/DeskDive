@@ -156,31 +156,46 @@ static NSRange dd_clamp_range(NSRange range, NSUInteger length) {
         ? [(NSAttributedString *)string string]
         : (NSString *)string;
     text = text ?: @"";
-    NSString *doc = [self documentText];
-    NSRange range;
-    if (replacementRange.location != NSNotFound) {
-        range = dd_clamp_range(replacementRange, doc.length);
-    } else if (self.markedText.length > 0) {
-        range = self.markedRangeInternal;
+    NSString *nextMarked;
+    BOOL draftChanged = NO;
+    NSUInteger insertedAt = 0;
+    if (self.markedText.length > 0) {
+        // A marked span always sits at the end of the single-line draft.
+        // replacementRange is relative to the start of that span; NSNotFound
+        // replaces the whole composition. Surrounding marked text stays marked.
+        NSRange span = NSMakeRange(0, self.markedText.length);
+        NSRange range = replacementRange.location == NSNotFound
+            ? span
+            : dd_clamp_range(replacementRange, span.length);
+        insertedAt = range.location;
+        NSString *prefix = [self.markedText substringToIndex:range.location];
+        NSString *suffix =
+            [self.markedText substringFromIndex:range.location + range.length];
+        nextMarked = [[prefix stringByAppendingString:text] stringByAppendingString:suffix];
     } else {
-        range = NSMakeRange(doc.length, 0);
+        // No composition yet: replacementRange (if any) addresses the
+        // committed document; NSNotFound inserts at the caret at the end.
+        NSRange doc = NSMakeRange(0, self.draft.length);
+        NSRange range = replacementRange.location == NSNotFound
+            ? NSMakeRange(doc.length, 0)
+            : dd_clamp_range(replacementRange, doc.length);
+        if (range.length > 0) {
+            NSString *prefix = [self.draft substringToIndex:range.location];
+            NSString *suffix = [self.draft substringFromIndex:range.location + range.length];
+            self.draft = [[prefix stringByAppendingString:suffix] mutableCopy];
+            draftChanged = YES;
+        }
+        nextMarked = text;
     }
-    // A marked range is anchored at the end of the single-line draft; any
-    // replaced span (replacementRange or the previous composition) collapses
-    // into committed text and the new composition previews at the end.
-    NSString *prefix = [doc substringToIndex:range.location];
-    NSString *suffix = [doc substringFromIndex:range.location + range.length];
-    NSString *nextDraft = [prefix stringByAppendingString:suffix];
-    BOOL draftChanged = ![nextDraft isEqualToString:self.draft];
-    self.draft = [nextDraft mutableCopy];
-    if (![text isEqualToString:self.markedText] || draftChanged) {
-        self.markedText = text;
-        NSUInteger location = MIN(selectedRange.location, text.length);
-        NSUInteger length = MIN(selectedRange.length, text.length - location);
-        self.markedSelectedRange = NSMakeRange(location, length);
-        if (draftChanged) [self emitDraft];
-        [self emitMarked];
-    }
+    BOOL markedChanged = ![nextMarked isEqualToString:self.markedText];
+    self.markedText = nextMarked;
+    // Selection is relative to the inserted string and updates even when the
+    // composition text is unchanged.
+    NSUInteger location = MIN(selectedRange.location, text.length);
+    NSUInteger length = MIN(selectedRange.length, text.length - location);
+    self.markedSelectedRange = NSMakeRange(insertedAt + location, length);
+    if (draftChanged) [self emitDraft];
+    if (markedChanged) [self emitMarked];
 }
 
 - (void)unmarkText {
@@ -222,7 +237,9 @@ static NSRange dd_clamp_range(NSRange range, NSUInteger length) {
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range
                          actualRange:(NSRangePointer)actualRange {
-    if (actualRange) *actualRange = range;
+    // The returned rect is always the end caret, so report the insertion
+    // point it corresponds to instead of echoing the requested range.
+    if (actualRange) *actualRange = NSMakeRange([self documentText].length, 0);
     NSWindow *window = self.window;
     NSRect frame = window ? window.frame : NSZeroRect;
     if (!self.hasCaret) {

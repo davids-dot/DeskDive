@@ -288,7 +288,7 @@ fn companion_pass_through_ignores_painted_halo_margin_and_maps_interactive_point
 
 #[cfg(target_os = "macos")]
 mod ime {
-    use std::ffi::{CStr, c_char};
+    use std::ffi::{CStr, CString, c_char};
 
     #[link(name = "deskdive_ime_fixture", kind = "static")]
     unsafe extern "C" {
@@ -347,6 +347,13 @@ mod ime {
             x: *mut f64,
             y: *mut f64,
             height: *mut f64,
+        );
+        fn dd_fixture_first_rect_actual(
+            handle: *mut std::ffi::c_void,
+            location: i64,
+            length: i64,
+            actual_location: *mut i64,
+            actual_length: *mut i64,
         );
         fn dd_fixture_begin_key(handle: *mut std::ffi::c_void);
         fn dd_fixture_end_key(handle: *mut std::ffi::c_void);
@@ -530,6 +537,67 @@ mod ime {
         unsafe { dd_fixture_set_caret(v, true, 120., 30., 18.) };
         unsafe { dd_fixture_first_rect(v, &mut x, &mut y, &mut height) };
         assert_eq!((x, y, height), (120., 30., 18.));
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn marked_replacement_is_relative_to_the_marked_span() {
+        let v = view();
+        insert(v, "😀", None);
+        mark(v, "ni", 2);
+        let _ = pop(v);
+        // "😀" stays committed; (0,2) replaces the marked "ni" with "你".
+        let c = CString::new("你").unwrap();
+        unsafe { dd_fixture_mark(v, c.as_ptr(), 1, 0, 0, 2) };
+        assert_eq!(pop(v), vec![(2, "你".into())]);
+        let (mut loc, mut len) = (0i64, 0i64);
+        unsafe { dd_fixture_marked_range(v, &mut loc, &mut len) };
+        assert_eq!((loc, len), (2, 1));
+        unsafe { dd_fixture_selected_range(v, &mut loc, &mut len) };
+        assert_eq!((loc, len), (3, 0));
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn marked_replacement_keeps_surrounding_composition() {
+        let v = view();
+        insert(v, "a", None);
+        mark(v, "nihao", 5);
+        let _ = pop(v);
+        let c = CString::new("X").unwrap();
+        unsafe { dd_fixture_mark(v, c.as_ptr(), 1, 0, 1, 1) };
+        assert_eq!(pop(v), vec![(2, "nXhao".into())]);
+        let (mut loc, mut len) = (0i64, 0i64);
+        unsafe { dd_fixture_marked_range(v, &mut loc, &mut len) };
+        assert_eq!((loc, len), (1, 5));
+        unsafe { dd_fixture_selected_range(v, &mut loc, &mut len) };
+        assert_eq!((loc, len), (3, 0));
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn selection_updates_when_marked_text_is_unchanged() {
+        let v = view();
+        insert(v, "ab", None);
+        mark(v, "ni", 2);
+        let _ = pop(v);
+        mark(v, "ni", 1);
+        assert!(pop(v).is_empty(), "unchanged composition must not re-emit");
+        let (mut loc, mut len) = (0i64, 0i64);
+        unsafe { dd_fixture_selected_range(v, &mut loc, &mut len) };
+        assert_eq!((loc, len), (3, 0));
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn first_rect_reports_the_caret_range() {
+        let v = view();
+        insert(v, "abc", None);
+        mark(v, "ni", 2);
+        let _ = pop(v);
+        let (mut loc, mut len) = (0i64, 0i64);
+        unsafe { dd_fixture_first_rect_actual(v, 1, 2, &mut loc, &mut len) };
+        assert_eq!((loc, len), (5, 0));
         unsafe { dd_fixture_view_release(v) };
     }
 

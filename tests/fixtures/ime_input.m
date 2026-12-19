@@ -92,6 +92,15 @@ void dd_fixture_first_rect(void *view, double *x, double *y, double *height) {
     if (height) *height = r.size.height;
 }
 
+void dd_fixture_first_rect_actual(void *view, long location, long length,
+                                  long *actual_location, long *actual_length) {
+    DDInputView *v = (__bridge DDInputView *)view;
+    NSRange actual = NSMakeRange(NSNotFound, 0);
+    [v firstRectForCharacterRange:NSMakeRange(location, length) actualRange:&actual];
+    if (actual_location) *actual_location = actual.location == NSNotFound ? -1 : (long)actual.location;
+    if (actual_length) *actual_length = (long)actual.length;
+}
+
 bool dd_fixture_is_editing(void *view) {
     return [(__bridge DDInputView *)view editing];
 }
