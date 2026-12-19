@@ -110,6 +110,7 @@ struct Frame {
     pill_dirty: bool,
     panel: Option<(Pixmap, Rect)>,
     panel_dirty: bool,
+    pill_caret: Option<Rect>,
 }
 
 fn disconnected() -> OverlayError {
@@ -265,6 +266,7 @@ impl Surfaces for Panels {
             pill_dirty: u.pill_dirty,
             panel: u.panel.map(|(p, b)| (p.clone(), b)),
             panel_dirty: u.panel_dirty,
+            pill_caret: u.pill_caret,
         };
         self.call(move |w| w.draw(frame))?;
         if uploaded {
@@ -321,6 +323,7 @@ impl Surfaces for Panels {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
         })
     }
 

@@ -285,3 +285,262 @@ fn companion_pass_through_ignores_painted_halo_margin_and_maps_interactive_point
         None
     );
 }
+
+#[cfg(target_os = "macos")]
+mod ime {
+    use std::ffi::{CStr, c_char};
+
+    #[link(name = "deskdive_ime_fixture", kind = "static")]
+    unsafe extern "C" {
+        fn dd_fixture_view_new() -> *mut std::ffi::c_void;
+        fn dd_fixture_view_release(handle: *mut std::ffi::c_void);
+        fn dd_fixture_view_set_editing(handle: *mut std::ffi::c_void, editing: bool);
+        fn dd_fixture_view_pop_event(
+            handle: *mut std::ffi::c_void,
+            text: *mut *const c_char,
+        ) -> i32;
+        fn dd_fixture_insert(
+            handle: *mut std::ffi::c_void,
+            utf8: *const c_char,
+            location: usize,
+            length: usize,
+        );
+        fn dd_fixture_mark(
+            handle: *mut std::ffi::c_void,
+            utf8: *const c_char,
+            sel_location: usize,
+            sel_length: usize,
+            rep_location: usize,
+            rep_length: usize,
+        );
+        fn dd_fixture_unmark(handle: *mut std::ffi::c_void);
+        fn dd_fixture_command(handle: *mut std::ffi::c_void, selector: *const c_char);
+        fn dd_fixture_set_caret(
+            handle: *mut std::ffi::c_void,
+            present: bool,
+            x: f64,
+            y: f64,
+            height: f64,
+        );
+        fn dd_fixture_has_marked(handle: *mut std::ffi::c_void) -> bool;
+        fn dd_fixture_marked_range(
+            handle: *mut std::ffi::c_void,
+            location: *mut i64,
+            length: *mut i64,
+        );
+        fn dd_fixture_selected_range(
+            handle: *mut std::ffi::c_void,
+            location: *mut i64,
+            length: *mut i64,
+        );
+        fn dd_fixture_substring(
+            handle: *mut std::ffi::c_void,
+            location: i64,
+            length: i64,
+            out: *mut c_char,
+            out_size: usize,
+            actual_location: *mut i64,
+            actual_length: *mut i64,
+        );
+        fn dd_fixture_first_rect(
+            handle: *mut std::ffi::c_void,
+            x: *mut f64,
+            y: *mut f64,
+            height: *mut f64,
+        );
+        fn dd_fixture_begin_key(handle: *mut std::ffi::c_void);
+        fn dd_fixture_end_key(handle: *mut std::ffi::c_void);
+    }
+
+    const NO_RANGE: usize = usize::MAX;
+
+    fn view() -> *mut std::ffi::c_void {
+        let handle = unsafe { dd_fixture_view_new() };
+        assert!(!handle.is_null());
+        unsafe { dd_fixture_view_set_editing(handle, true) };
+        handle
+    }
+
+    fn pop(handle: *mut std::ffi::c_void) -> Vec<(i32, String)> {
+        let mut events = Vec::new();
+        loop {
+            let mut text: *const c_char = std::ptr::null();
+            let kind = unsafe { dd_fixture_view_pop_event(handle, &mut text) };
+            if kind == 0 {
+                break;
+            }
+            let body = if text.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            events.push((kind, body));
+        }
+        events
+    }
+
+    fn mark(handle: *mut std::ffi::c_void, text: &str, sel: usize) {
+        let c = std::ffi::CString::new(text).unwrap();
+        unsafe { dd_fixture_mark(handle, c.as_ptr(), sel, 0, NO_RANGE, 0) };
+    }
+
+    fn insert(handle: *mut std::ffi::c_void, text: &str, range: Option<(usize, usize)>) {
+        let c = std::ffi::CString::new(text).unwrap();
+        let (location, length) = range.unwrap_or((NO_RANGE, 0));
+        unsafe { dd_fixture_insert(handle, c.as_ptr(), location, length) };
+    }
+
+    fn command(handle: *mut std::ffi::c_void, selector: &str) {
+        let c = std::ffi::CString::new(selector).unwrap();
+        unsafe { dd_fixture_command(handle, c.as_ptr()) };
+    }
+
+    #[test]
+    fn composed_text_commits_as_one_draft_snapshot() {
+        let v = view();
+        assert!(pop(v).is_empty());
+        mark(v, "ni", 2);
+        assert_eq!(pop(v), vec![(2, "ni".into())]);
+        insert(v, "你好", None);
+        assert_eq!(pop(v), vec![(1, "你好".into()), (2, "".into())]);
+        assert!(!unsafe { dd_fixture_has_marked(v) });
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn return_commits_the_composition_instead_of_submitting() {
+        let v = view();
+        mark(v, "ma", 2);
+        pop(v);
+        command(v, "insertNewline:");
+        assert_eq!(pop(v), vec![(1, "ma".into()), (2, "".into())]);
+        // The following Return, with no composition, is a real submit.
+        command(v, "insertNewline:");
+        assert_eq!(pop(v), vec![(3, "".into())]);
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn return_entering_during_composition_never_submits_even_after_ime_commit() {
+        let v = view();
+        mark(v, "ni", 2);
+        pop(v);
+        // One physical Return: the IME commits first, then forwards newline.
+        unsafe { dd_fixture_begin_key(v) };
+        insert(v, "你", None);
+        command(v, "insertNewline:");
+        unsafe { dd_fixture_end_key(v) };
+        let events = pop(v);
+        assert_eq!(
+            events,
+            vec![(1, "你".into()), (2, "".into())],
+            "no ENTER event may be queued for the Return that committed"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_composition_and_emits_escape_only_when_idle() {
+        let v = view();
+        mark(v, "ni", 2);
+        pop(v);
+        command(v, "cancelOperation:");
+        assert_eq!(pop(v), vec![(2, "".into())]);
+        assert!(!unsafe { dd_fixture_has_marked(v) });
+        command(v, "cancelOperation:");
+        assert_eq!(pop(v), vec![(4, "".into())]);
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn replacement_ranges_target_utf16_offsets_including_emoji() {
+        let v = view();
+        insert(v, "a", None);
+        insert(v, "😀", None);
+        insert(v, "b", None);
+        let _ = pop(v);
+        // "a😀b" is 4 UTF-16 units. Replace the emoji (1..3) with "好".
+        insert(v, "好", Some((1, 2)));
+        assert_eq!(pop(v), vec![(1, "a好b".into())]);
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn unmark_text_commits_the_marked_preview() {
+        let v = view();
+        mark(v, "wo", 2);
+        pop(v);
+        unsafe { dd_fixture_unmark(v) };
+        assert_eq!(pop(v), vec![(1, "wo".into()), (2, "".into())]);
+        assert!(!unsafe { dd_fixture_has_marked(v) });
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn delete_forward_is_ignored_and_delete_backward_removes_one_grapheme() {
+        let v = view();
+        insert(v, "A", None);
+        insert(v, "😀", None);
+        let _ = pop(v);
+        command(v, "deleteForward:");
+        assert!(pop(v).is_empty());
+        command(v, "deleteBackward:");
+        assert_eq!(pop(v), vec![(1, "A".into())]);
+        command(v, "deleteBackward:");
+        assert_eq!(pop(v), vec![(1, "".into())]);
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn marked_range_and_substring_use_utf16_offsets_after_the_draft() {
+        let v = view();
+        insert(v, "a", None);
+        let _ = pop(v);
+        let mut location = 0i64;
+        let mut length = 0i64;
+        unsafe { dd_fixture_marked_range(v, &mut location, &mut length) };
+        assert_eq!(location, -1);
+        assert_eq!(length, 0);
+
+        mark(v, "ni", 2);
+        let _ = pop(v);
+        unsafe { dd_fixture_marked_range(v, &mut location, &mut length) };
+        assert_eq!((location, length), (1, 2));
+        unsafe { dd_fixture_selected_range(v, &mut location, &mut length) };
+        assert_eq!((location, length), (3, 0));
+
+        let mut out = [0i8; 32];
+        let mut actual = (0i64, 0i64);
+        unsafe {
+            dd_fixture_substring(v, 0, 2, out.as_mut_ptr(), 32, &mut actual.0, &mut actual.1)
+        };
+        assert_eq!(actual, (0, 2));
+        let text = unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy();
+        assert_eq!(text, "an");
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn candidate_window_follows_the_caret_when_set() {
+        let v = view();
+        let (mut x, mut y, mut height) = (0., 0., 0.);
+        unsafe { dd_fixture_first_rect(v, &mut x, &mut y, &mut height) };
+        assert_eq!((x, y, height), (16., 4., 1.), "fallback without caret");
+        unsafe { dd_fixture_set_caret(v, true, 120., 30., 18.) };
+        unsafe { dd_fixture_first_rect(v, &mut x, &mut y, &mut height) };
+        assert_eq!((x, y, height), (120., 30., 18.));
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn leaving_edit_clears_the_draft_and_composition() {
+        let v = view();
+        mark(v, "ni", 2);
+        let _ = pop(v);
+        unsafe { dd_fixture_view_set_editing(v, false) };
+        assert!(!unsafe { dd_fixture_has_marked(v) });
+        assert!(pop(v).is_empty());
+        unsafe { dd_fixture_view_release(v) };
+    }
+}

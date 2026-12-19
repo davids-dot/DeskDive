@@ -70,6 +70,8 @@ pub(super) enum UiInput {
     CardScroll(i32),
     TogglePanel,
     Text(String),
+    /// Full committed draft snapshot from a platform input method (UTF-8).
+    Draft(String),
     /// Input-method composition preview (not committed yet). Empty clears it.
     Composing(String),
     Backspace,
@@ -515,6 +517,8 @@ struct Hud<S> {
     command: String,
     /// Input-method composition preview shown after the draft.
     marked: String,
+    /// Rendered editor caret (pill-local pixels) for IME candidate placement.
+    editor_caret: Option<Rect>,
     shared: Shared,
     context: HudContext,
     animation: Animation,
@@ -585,6 +589,7 @@ impl<S: Surfaces> Hud<S> {
             focused_editing: false,
             command: String::new(),
             marked: String::new(),
+            editor_caret: None,
             countdown: None,
             expired_presentation: None,
             last_panel_gen: Some(0),
@@ -1105,6 +1110,7 @@ impl<S: Surfaces> Hud<S> {
             if !self.desired_editing {
                 self.command.clear();
                 self.marked.clear();
+                self.editor_caret = None;
             }
         }
         let now = Instant::now();
@@ -1199,6 +1205,11 @@ impl<S: Surfaces> Hud<S> {
                 self.renderer
                     .pill(state, layout, text, self.animation.phase())?,
             );
+            self.editor_caret = if *state == PillState::Editing {
+                self.renderer.editor_caret(layout, text)
+            } else {
+                None
+            };
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
@@ -1284,6 +1295,7 @@ impl<S: Surfaces> Hud<S> {
                 face,
                 pill_input,
                 panel_input,
+                pill_caret: self.editor_caret,
             })?;
             self.last_panel_gen = Some(self.chrome.panel_gen);
         }
@@ -1293,6 +1305,7 @@ impl<S: Surfaces> Hud<S> {
     fn finish_edit(&mut self) -> ResultOf<String> {
         self.desired_editing = false;
         self.marked.clear();
+        self.editor_caret = None;
         self.set_focus(false)?;
         Ok(std::mem::take(&mut self.command))
     }
@@ -1561,6 +1574,13 @@ impl<S: Surfaces> Hud<S> {
                     self.marked.clear();
                     repaint = true;
                 }
+                UiInput::Draft(s) if self.desired_editing => {
+                    let next: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if self.command != next {
+                        self.command = next;
+                        repaint = true;
+                    }
+                }
                 UiInput::Composing(s) if self.desired_editing => {
                     if self.marked != s {
                         self.marked = s;
@@ -1568,13 +1588,24 @@ impl<S: Surfaces> Hud<S> {
                     }
                 }
                 UiInput::Backspace if self.desired_editing => {
-                    self.command.pop();
-                    repaint = true;
+                    if self.marked.is_empty() {
+                        self.command.pop();
+                        repaint = true;
+                    }
                 }
-                UiInput::Enter if self.desired_editing && !self.command.trim().is_empty() => {
-                    self.marked.clear();
+                UiInput::Enter
+                    if self.desired_editing
+                        && self.marked.is_empty()
+                        && !self.command.trim().is_empty() =>
+                {
                     let command = self.finish_edit()?;
                     self.emit(OverlayEvent::SubmitCommand(command))?;
+                    repaint = true;
+                }
+                // Escape while composing only cancels the composition; the
+                // draft stays and editing continues.
+                UiInput::Escape if self.desired_editing && !self.marked.is_empty() => {
+                    self.marked.clear();
                     repaint = true;
                 }
                 UiInput::Escape | UiInput::FocusLost if self.desired_editing => {

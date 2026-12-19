@@ -3,8 +3,9 @@
 // The pill's content view IS this NSImageView subclass, so the same bitmap
 // still renders the pill while the view also speaks NSTextInputClient.
 // keyDown feeds interpretKeyEvents:, which lets the active input method
-// (Pinyin, Sogou, Japanese IME, ...) compose and commit text. Committed text,
-// composition previews and editing commands are queued for Rust to drain.
+// (Pinyin, Sogou, Japanese IME, ...) compose and commit text. Draft and
+// composition previews are queued as full snapshots for Rust to drain, so
+// replacement ranges and UTF-16 offsets stay consistent across the bridge.
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <stdbool.h>
@@ -12,11 +13,12 @@
 
 enum {
     DD_INPUT_NONE = 0,
-    DD_INPUT_TEXT = 1,
+    // Full committed draft snapshot (UTF-8).
+    DD_INPUT_DRAFT = 1,
+    // Composition preview snapshot; empty clears the preview.
     DD_INPUT_MARKED = 2,
-    DD_INPUT_BACKSPACE = 3,
-    DD_INPUT_ENTER = 4,
-    DD_INPUT_ESCAPE = 5,
+    DD_INPUT_ENTER = 3,
+    DD_INPUT_ESCAPE = 4,
 };
 
 void dd_input_view_set_window_focus(void *handle);
@@ -30,25 +32,34 @@ void dd_input_view_set_window_focus(void *handle);
 
 @interface DDInputView : NSImageView <NSTextInputClient>
 @property(nonatomic) BOOL editing;
-@property(nonatomic) BOOL contextActive;
+@property(nonatomic, strong) NSMutableString *draft;
 @property(nonatomic, copy) NSString *markedText;
+@property(nonatomic) NSRange markedSelectedRange;
+@property(nonatomic) BOOL composingAtKeyDown;
 @property(nonatomic, strong) NSMutableArray<DDInputEvent *> *queue;
 @property(nonatomic, copy) NSString *lastPopped;
 @property(nonatomic, strong) NSTextInputContext *imeContext;
+@property(nonatomic) BOOL hasCaret;
+@property(nonatomic) CGFloat caretX;
+@property(nonatomic) CGFloat caretY;
+@property(nonatomic) CGFloat caretHeight;
 @end
 
 @implementation DDInputView
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        _queue = [NSMutableArray array];
+        _draft = [NSMutableString string];
         _markedText = @"";
+        _markedSelectedRange = NSMakeRange(0, 0);
+        _queue = [NSMutableArray array];
     }
     return self;
 }
 
 // NSView returns nil unless the view is editable. The pill is not an image
 // editor, but it does implement NSTextInputClient, so own the context here.
+// AppKit activates it when the view becomes first responder.
 - (NSTextInputContext *)inputContext {
     if (!self.imeContext) {
         self.imeContext = [[NSTextInputContext alloc] initWithClient:self];
@@ -67,9 +78,47 @@ void dd_input_view_set_window_focus(void *handle);
     [self.queue addObject:event];
 }
 
+- (void)emitDraft {
+    [self push:DD_INPUT_DRAFT text:self.draft];
+}
+
+- (void)emitMarked {
+    [self push:DD_INPUT_MARKED text:self.markedText ?: @""];
+}
+
+- (NSString *)documentText {
+    return [self.draft stringByAppendingString:self.markedText ?: @""];
+}
+
+- (NSRange)markedRangeInternal {
+    if (self.markedText.length > 0) {
+        return NSMakeRange(self.draft.length, self.markedText.length);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+static NSRange dd_clamp_range(NSRange range, NSUInteger length) {
+    if (range.location == NSNotFound || range.location > length) {
+        return NSMakeRange(length, 0);
+    }
+    NSUInteger maxLength = length - range.location;
+    return NSMakeRange(range.location, MIN(range.length, maxLength));
+}
+
+- (void)commitMarkedText {
+    if (self.markedText.length == 0) return;
+    [self.draft appendString:self.markedText];
+    self.markedText = @"";
+    self.markedSelectedRange = NSMakeRange(0, 0);
+    [self emitDraft];
+    [self emitMarked];
+}
+
 - (void)keyDown:(NSEvent *)event {
     if (!self.editing) return;
+    self.composingAtKeyDown = self.markedText.length > 0;
     [self interpretKeyEvents:@[event]];
+    self.composingAtKeyDown = NO;
 }
 
 // MARK: NSTextInputClient
@@ -78,12 +127,26 @@ void dd_input_view_set_window_focus(void *handle);
     NSString *text = [string isKindOfClass:[NSAttributedString class]]
         ? [(NSAttributedString *)string string]
         : (NSString *)string;
-    self.markedText = @"";
-    if (text.length > 0) {
-        [self push:DD_INPUT_TEXT text:text];
+    text = text ?: @"";
+    NSString *doc = [self documentText];
+    NSRange range;
+    if (replacementRange.location != NSNotFound) {
+        range = dd_clamp_range(replacementRange, doc.length);
+    } else if (self.markedText.length > 0) {
+        range = self.markedRangeInternal;
     } else {
-        [self push:DD_INPUT_MARKED text:@""];
+        range = NSMakeRange(doc.length, 0);
     }
+    NSString *prefix = [doc substringToIndex:range.location];
+    NSString *suffix = [doc substringFromIndex:range.location + range.length];
+    NSString *next = [[prefix stringByAppendingString:text] stringByAppendingString:suffix];
+    BOOL draftChanged = ![next isEqualToString:self.draft];
+    BOOL hadMarked = self.markedText.length > 0;
+    self.draft = [next mutableCopy];
+    self.markedText = @"";
+    self.markedSelectedRange = NSMakeRange(0, 0);
+    if (draftChanged) [self emitDraft];
+    if (hadMarked) [self emitMarked];
 }
 
 - (void)setMarkedText:(id)string
@@ -92,14 +155,37 @@ void dd_input_view_set_window_focus(void *handle);
     NSString *text = [string isKindOfClass:[NSAttributedString class]]
         ? [(NSAttributedString *)string string]
         : (NSString *)string;
-    self.markedText = text ?: @"";
-    [self push:DD_INPUT_MARKED text:self.markedText];
+    text = text ?: @"";
+    NSString *doc = [self documentText];
+    NSRange range;
+    if (replacementRange.location != NSNotFound) {
+        range = dd_clamp_range(replacementRange, doc.length);
+    } else if (self.markedText.length > 0) {
+        range = self.markedRangeInternal;
+    } else {
+        range = NSMakeRange(doc.length, 0);
+    }
+    // A marked range is anchored at the end of the single-line draft; any
+    // replaced span (replacementRange or the previous composition) collapses
+    // into committed text and the new composition previews at the end.
+    NSString *prefix = [doc substringToIndex:range.location];
+    NSString *suffix = [doc substringFromIndex:range.location + range.length];
+    NSString *nextDraft = [prefix stringByAppendingString:suffix];
+    BOOL draftChanged = ![nextDraft isEqualToString:self.draft];
+    self.draft = [nextDraft mutableCopy];
+    if (![text isEqualToString:self.markedText] || draftChanged) {
+        self.markedText = text;
+        NSUInteger location = MIN(selectedRange.location, text.length);
+        NSUInteger length = MIN(selectedRange.length, text.length - location);
+        self.markedSelectedRange = NSMakeRange(location, length);
+        if (draftChanged) [self emitDraft];
+        [self emitMarked];
+    }
 }
 
 - (void)unmarkText {
-    if (self.markedText.length == 0) return;
-    self.markedText = @"";
-    [self push:DD_INPUT_MARKED text:@""];
+    // Unmarking turns the marked text into ordinary committed text.
+    [self commitMarkedText];
 }
 
 - (BOOL)hasMarkedText {
@@ -107,19 +193,27 @@ void dd_input_view_set_window_focus(void *handle);
 }
 
 - (NSRange)markedRange {
-    if (self.markedText.length > 0) {
-        return NSMakeRange(0, self.markedText.length);
-    }
-    return NSMakeRange(NSNotFound, 0);
+    return [self markedRangeInternal];
 }
 
 - (NSRange)selectedRange {
-    return NSMakeRange(self.markedText.length, 0);
+    if (self.markedText.length > 0) {
+        return NSMakeRange(self.draft.length + self.markedSelectedRange.location,
+                           self.markedSelectedRange.length);
+    }
+    return NSMakeRange(self.draft.length, 0);
 }
 
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
                                                 actualRange:(NSRangePointer)actualRange {
-    return nil;
+    NSString *doc = [self documentText];
+    if (range.location == NSNotFound || range.location > doc.length) {
+        if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
+        return nil;
+    }
+    NSRange actual = dd_clamp_range(range, doc.length);
+    if (actualRange) *actualRange = actual;
+    return [[NSAttributedString alloc] initWithString:[doc substringWithRange:actual]];
 }
 
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
@@ -130,44 +224,53 @@ void dd_input_view_set_window_focus(void *handle);
                          actualRange:(NSRangePointer)actualRange {
     if (actualRange) *actualRange = range;
     NSWindow *window = self.window;
-    if (!window) return NSZeroRect;
-    // Screen coordinates for the candidate window: just below the pill's
-    // caret, near its left edge. The pill is horizontal and short.
-    NSRect frame = window.frame;
-    return NSMakeRect(frame.origin.x + 16.0, frame.origin.y + 4.0, 1.0,
-                      MAX(frame.size.height - 8.0, 1.0));
+    NSRect frame = window ? window.frame : NSZeroRect;
+    if (!self.hasCaret) {
+        return NSMakeRect(frame.origin.x + 16.0, frame.origin.y + 4.0, 1.0,
+                          MAX(frame.size.height - 8.0, 1.0));
+    }
+    return NSMakeRect(frame.origin.x + self.caretX, frame.origin.y + self.caretY, 1.0,
+                      MAX(self.caretHeight, 1.0));
 }
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point {
-    return 0;
+    return [self documentText].length;
 }
 
 - (void)doCommandBySelector:(SEL)selector {
     if (selector == @selector(insertNewline:) ||
         selector == @selector(insertNewlineIgnoringFieldEditor:) ||
         selector == @selector(insertLineBreak:)) {
-        // While composing, Return belongs to the input method; some IMEs
-        // still forward it, in which case commit the preview instead.
-        if (self.markedText.length > 0) {
-            NSString *text = self.markedText;
-            self.markedText = @"";
-            [self push:DD_INPUT_TEXT text:text];
-        } else {
-            [self push:DD_INPUT_ENTER text:@""];
+        // A Return that enters while composition is active belongs to the
+        // input method: it commits the composition (possibly the IME already
+        // called insertText:) and must never submit the draft.
+        if (self.composingAtKeyDown || self.markedText.length > 0) {
+            [self commitMarkedText];
+            return;
+        }
+        [self push:DD_INPUT_ENTER text:@""];
+        return;
+    }
+    if (selector == @selector(deleteBackward:)) {
+        if (self.markedText.length == 0 && self.draft.length > 0) {
+            NSRange composed =
+                [self.draft rangeOfComposedCharacterSequenceAtIndex:self.draft.length - 1];
+            [self.draft deleteCharactersInRange:composed];
+            [self emitDraft];
         }
         return;
     }
-    if (selector == @selector(deleteBackward:) ||
-        selector == @selector(deleteForward:)) {
-        if (self.markedText.length == 0) {
-            [self push:DD_INPUT_BACKSPACE text:@""];
-        }
+    if (selector == @selector(deleteForward:)) {
+        // The caret is always at the end of the draft; there is nothing to
+        // delete to the right, and it must not erase the preceding character.
         return;
     }
     if (selector == @selector(cancelOperation:)) {
         if (self.markedText.length > 0) {
             self.markedText = @"";
-            [self push:DD_INPUT_MARKED text:@""];
+            self.markedSelectedRange = NSMakeRange(0, 0);
+            if (self.imeContext) [self.imeContext discardMarkedText];
+            [self emitMarked];
         } else {
             [self push:DD_INPUT_ESCAPE text:@""];
         }
@@ -189,17 +292,14 @@ void dd_input_view_release(void *handle) {
     (void)view;
 }
 
-static void dd_input_view_activate(DDInputView *view) {
-    if (view.contextActive) return;
-    NSTextInputContext *context = view.inputContext;
-    if (!context) return;
-    view.contextActive = YES;
-    [context activate];
-}
 
-static void dd_input_view_deactivate(DDInputView *view) {
-    view.contextActive = NO;
-    [view.imeContext deactivate];
+void dd_input_view_set_caret(void *handle, bool present, double x, double yFromBottom, double height) {
+    if (!handle) return;
+    DDInputView *view = (__bridge DDInputView *)handle;
+    view.hasCaret = present;
+    view.caretX = x;
+    view.caretY = yFromBottom;
+    view.caretHeight = height;
 }
 
 void dd_input_view_set_editing(void *handle, bool editing) {
@@ -210,8 +310,13 @@ void dd_input_view_set_editing(void *handle, bool editing) {
     if (editing) {
         dd_input_view_set_window_focus(handle);
     } else {
-        dd_input_view_deactivate(view);
-        view.markedText = @"";
+        if (view.markedText.length > 0) {
+            view.markedText = @"";
+            if (view.imeContext) [view.imeContext discardMarkedText];
+        }
+        view.markedSelectedRange = NSMakeRange(0, 0);
+        view.draft = [NSMutableString string];
+        view.hasCaret = NO;
         [view.queue removeAllObjects];
         if (view.window) [view.window makeFirstResponder:nil];
     }
@@ -227,7 +332,6 @@ void dd_input_view_set_window_focus(void *handle) {
         [view.window makeKeyWindow];
         [view.window makeFirstResponder:view];
     }
-    dd_input_view_activate(view);
 }
 
 int32_t dd_input_view_pop_event(void *handle, const char **text) {

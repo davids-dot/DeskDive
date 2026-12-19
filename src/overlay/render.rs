@@ -669,6 +669,44 @@ impl Renderer {
         Ok(canvas)
     }
 
+    /// Rendered caret rect inside the editor (pill-local pixels, top-left
+    /// origin). Mirrors the caret drawn by `pill` so the IME candidate
+    /// window can anchor to it.
+    pub(super) fn editor_caret(&mut self, layout: &PillLayout, command: &str) -> Option<Rect> {
+        let r = layout.editor?;
+        let s = layout.scale;
+        let caret_x = if command.is_empty() {
+            r.x
+        } else {
+            let size = 14. * s;
+            let mut buffer = Buffer::new_empty(Metrics::new(size, r.height as f32));
+            buffer.set_size(Some(r.width as f32), Some(r.height as f32));
+            buffer.set_wrap(Wrap::None);
+            let limit = EllipsizeHeightLimit::Lines(1);
+            buffer.set_ellipsize(Ellipsize::Start(limit));
+            buffer.set_text(
+                command.lines().next().unwrap_or_default(),
+                &Attrs::new().weight(Weight::NORMAL),
+                Shaping::Advanced,
+                Some(Align::Left),
+            );
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            let width = buffer
+                .layout_runs()
+                .next()
+                .map_or(0, |run| run.line_w.ceil() as i32);
+            r.x + width.min(r.width as i32)
+        };
+        let height = (18. * s).round() as u32;
+        let y = (layout.bounds.height as f32 / 2. - 9. * s).round() as i32;
+        Some(Rect {
+            x: caret_x,
+            y,
+            width: (1.5 * s).round().max(1.) as u32,
+            height,
+        })
+    }
+
     pub(super) fn pill(
         &mut self,
         state: &PillState,
@@ -1411,5 +1449,37 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn editor_caret_follows_the_draft_and_stays_inside_the_editor() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: host,
+            shapes: vec![],
+            pill: PillState::Editing,
+        };
+        let layout = PillLayout::live_with_fonts(
+            &scene,
+            host,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut renderer.fonts,
+        );
+        let editor = layout.editor.unwrap();
+        let empty = renderer.editor_caret(&layout, "").unwrap();
+        assert_eq!(empty.x, editor.x);
+        let typed = renderer.editor_caret(&layout, "你好").unwrap();
+        assert!(typed.x > empty.x);
+        assert!(typed.x <= editor.x + editor.width as i32);
+        assert!(typed.y >= editor.y);
+        assert!(typed.y + typed.height as i32 <= editor.y + editor.height as i32);
     }
 }

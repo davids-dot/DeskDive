@@ -703,6 +703,12 @@ impl Owner {
                     return;
                 }
                 self.last_escape = Some(event);
+                // While the local editor is focused the overlay owns a single
+                // Escape: it cancels a composition first and only then emits
+                // CancelEdit. Double-Escape above still terminates.
+                if self.status.state == Editing {
+                    return;
+                }
                 if !matches!(self.status.state, Paused | Terminated) {
                     let _ = self.interrupt(Paused).await;
                 }

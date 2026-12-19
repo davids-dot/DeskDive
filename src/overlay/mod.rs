@@ -287,6 +287,8 @@ struct DrawUpdate<'a> {
     pub face: FaceKind,
     pub pill_input: Option<InputShape>,
     pub panel_input: Option<InputShape>,
+    /// Rendered editor caret (pill-local pixels) for IME candidate placement.
+    pub pill_caret: Option<Rect>,
 }
 
 trait Surfaces {
@@ -348,6 +350,7 @@ trait Surfaces {
             update.face,
             update.pill_input,
             update.panel_input,
+            update.pill_caret,
         );
         self.draw(
             update.canvas,

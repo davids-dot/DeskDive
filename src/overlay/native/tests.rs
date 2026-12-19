@@ -258,7 +258,7 @@ fn input_method_composition_preview_is_not_submitted() {
     let mut events = hud.events.stream();
     hud.present(scene(PillState::Editing), true).unwrap();
     hud.windows.inputs = vec![
-        UiInput::Text("打".into()),
+        UiInput::Draft("打".into()),
         UiInput::Composing("zi".into()),
         UiInput::Composing("字".into()),
     ];
@@ -266,14 +266,75 @@ fn input_method_composition_preview_is_not_submitted() {
     assert_eq!(hud.command, "打");
     assert_eq!(hud.marked, "字");
     assert!(events.next().now_or_never().is_none());
-    // Selecting a candidate commits the composition and clears the preview.
-    hud.windows.inputs = vec![UiInput::Text("字".into()), UiInput::Enter];
+}
+
+#[test]
+fn input_method_commit_replaces_the_draft_without_submitting() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("打".into()),
+        UiInput::Composing("zi".into()),
+        UiInput::Draft("打字".into()),
+        UiInput::Composing("".into()),
+    ];
     hud.poll().unwrap();
+    assert_eq!(hud.command, "打字");
+    assert!(hud.marked.is_empty());
+    assert!(events.next().now_or_never().is_none());
+    assert!(hud.windows.editing);
+}
+
+#[test]
+fn return_after_the_commit_submits_the_draft() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Composing("zi".into()),
+        UiInput::Composing("字".into()),
+    ];
+    hud.poll().unwrap();
+    assert!(hud.command.is_empty());
+    // The IME commits the candidate; a following Return is a real submit.
+    hud.windows.inputs = vec![
+        UiInput::Draft("字".into()),
+        UiInput::Composing("".into()),
+        UiInput::Enter,
+    ];
+    hud.poll().unwrap();
+    assert!(!hud.windows.editing);
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::SubmitCommand("打字".into())
+        OverlayEvent::SubmitCommand("字".into())
     );
+}
+
+#[test]
+fn escape_cancels_only_the_composition() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("draft".into()),
+        UiInput::Composing("ni".into()),
+        UiInput::Escape,
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "draft");
     assert!(hud.marked.is_empty());
+    assert!(hud.windows.editing);
+    assert!(events.next().now_or_never().is_none());
+
+    // A second Escape with no composition leaves the editor and cancels it.
+    hud.windows.inputs = vec![UiInput::Escape];
+    hud.poll().unwrap();
+    assert!(!hud.windows.editing);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelEdit
+    );
 }
 
 #[test]

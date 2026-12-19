@@ -46,8 +46,9 @@ unsafe extern "C" {
     ) -> ObjcBool;
     fn dd_input_view_new() -> Id;
     fn dd_input_view_release(view: Id);
-    fn dd_input_view_set_editing(view: Id, editing: ObjcBool);
+    fn dd_input_view_set_editing(view: Id, editing: bool);
     fn dd_input_view_set_window_focus(view: Id);
+    fn dd_input_view_set_caret(view: Id, present: bool, x: f64, y_from_bottom: f64, height: f64);
     fn dd_input_view_pop_event(view: Id, text: *mut *const c_char) -> i32;
 }
 
@@ -56,11 +57,10 @@ unsafe extern "C" {
 // compose text into the pill. The Objective-C implementation lives in
 // src/overlay/macos/input.m.
 const INPUT_NONE: i32 = 0;
-const INPUT_TEXT: i32 = 1;
+const INPUT_DRAFT: i32 = 1;
 const INPUT_MARKED: i32 = 2;
-const INPUT_BACKSPACE: i32 = 3;
-const INPUT_ENTER: i32 = 4;
-const INPUT_ESCAPE: i32 = 5;
+const INPUT_ENTER: i32 = 3;
+const INPUT_ESCAPE: i32 = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -238,7 +238,7 @@ impl Application {
                 w.sync_hover(crate::desktop::macos::current_pointer());
                 if w.visible && w.editing && msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
                     w.editing = false;
-                    dd_input_view_set_editing(w.pill_view(), NO);
+                    dd_input_view_set_editing(w.pill_view(), false);
                     w.events.push(UiInput::FocusLost);
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
@@ -500,9 +500,18 @@ struct Surface {
     input: Option<InputShape>,
     ignoring: bool,
     /// Pill only: the IME-capable content view, kept across moves.
-    input_view: Option<Id>,
+    input_view: Option<InputView>,
     /// Whether the last draw re-parented the input view (needs focus again).
     view_replaced: bool,
+}
+
+/// Retained reference to the Objective-C input view; released on drop.
+struct InputView(Id);
+
+impl Drop for InputView {
+    fn drop(&mut self) {
+        unsafe { dd_input_view_release(self.0) };
+    }
 }
 impl Surface {
     fn hover(&mut self, cursor: Option<CGPoint>, dragging: bool) {
@@ -538,17 +547,18 @@ impl Surface {
         Some(rect(x, y, w, h))
     }
     fn new(pill: bool) -> Result<Self, OverlayError> {
+        let window = Panel::new(false, pill)?;
         let input_view = if pill {
             let view = unsafe { dd_input_view_new() };
             if view.is_null() {
                 return Err(OverlayError::Backend("DDInputView".into()));
             }
-            Some(view)
+            Some(InputView(view))
         } else {
             None
         };
         Ok(Self {
-            window: Panel::new(false, pill)?,
+            window,
             placement: None,
             ordered: false,
             bitmap: None,
@@ -604,9 +614,9 @@ impl Surface {
             .is_none_or(|old| old.viewport != viewport || old.scale != scale);
         self.view_replaced = false;
         if moved {
-            let bitmap = match self.input_view {
+            let bitmap = match &self.input_view {
                 Some(view) => Bitmap::with_view(
-                    view,
+                    view.0,
                     crop,
                     rect(0., 0., frame.size.width, frame.size.height),
                 )?,
@@ -785,7 +795,37 @@ impl Windows {
 
     /// The pill's IME-capable content view, if one was created.
     fn pill_view(&self) -> Id {
-        self.pill.input_view.unwrap_or(null_mut())
+        self.pill
+            .input_view
+            .as_ref()
+            .map_or(null_mut(), |view| view.0)
+    }
+
+    /// Push the rendered caret rect (pill-local, top-left origin, physical
+    /// pixels) to the input method so the candidate window follows the caret.
+    fn update_caret(&self, caret: Option<Rect>) {
+        let view = self.pill_view();
+        if view.is_null() {
+            return;
+        }
+        let Some(placement) = self.pill.placement else {
+            return;
+        };
+        match caret {
+            Some(r) => {
+                let frame: CGRect = unsafe { msg!(view, c"frame", CGRect) };
+                let (dx, dy) = placement.viewport.crop_offset;
+                let x = (r.x - dx) as f64 / placement.scale;
+                let y_top = (r.y - dy) as f64 / placement.scale;
+                let height = r.height as f64 / placement.scale;
+                // AppKit coordinates are bottom-left; `r` is top-left pixels.
+                let y_from_bottom = frame.size.height - y_top - height;
+                unsafe {
+                    dd_input_view_set_caret(view, true, x, y_from_bottom, height);
+                }
+            }
+            None => unsafe { dd_input_view_set_caret(view, false, 0., 0., 0.) },
+        }
     }
 
     pub(super) fn draw(&mut self, f: Frame) -> Result<(), OverlayError> {
@@ -807,6 +847,7 @@ impl Windows {
                 dd_input_view_set_window_focus(self.pill_view());
             }
         }
+        self.update_caret(f.pill_caret);
         self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
@@ -881,12 +922,12 @@ impl Windows {
             if self.editing {
                 unsafe {
                     msg!(self.pill.window.0, c"makeKeyWindow", ());
-                    dd_input_view_set_editing(self.pill_view(), YES);
+                    dd_input_view_set_editing(self.pill_view(), true);
                     dd_input_view_set_window_focus(self.pill_view());
                 }
             }
         } else {
-            unsafe { dd_input_view_set_editing(self.pill_view(), NO) };
+            unsafe { dd_input_view_set_editing(self.pill_view(), false) };
             HUD.lock().unwrap().publish(None);
         }
         Ok(())
@@ -899,10 +940,10 @@ impl Windows {
                     if msg!(self.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
                         return Err(OverlayError::Backend("NSPanel.makeKeyWindow".into()));
                     }
-                    dd_input_view_set_editing(self.pill_view(), YES);
+                    dd_input_view_set_editing(self.pill_view(), true);
                     dd_input_view_set_window_focus(self.pill_view());
                 } else {
-                    dd_input_view_set_editing(self.pill_view(), NO);
+                    dd_input_view_set_editing(self.pill_view(), false);
                     msg!(self.pill.window.0, c"resignKeyWindow", ());
                 }
             }
@@ -918,16 +959,10 @@ impl Windows {
                 let mut text: *const c_char = std::ptr::null();
                 match dd_input_view_pop_event(view, &mut text) {
                     INPUT_NONE => break,
-                    INPUT_TEXT => {
-                        let s = text_to_string(text);
-                        if !s.is_empty() {
-                            self.events.push(UiInput::Text(s));
-                        }
-                    }
+                    INPUT_DRAFT => self.events.push(UiInput::Draft(text_to_string(text))),
                     INPUT_MARKED => {
                         self.events.push(UiInput::Composing(text_to_string(text)));
                     }
-                    INPUT_BACKSPACE => self.events.push(UiInput::Backspace),
                     INPUT_ENTER => self.events.push(UiInput::Enter),
                     INPUT_ESCAPE => self.events.push(UiInput::Escape),
                     _ => {}
@@ -1056,6 +1091,5 @@ fn text_to_string(ptr: *const c_char) -> String {
 impl Drop for Windows {
     fn drop(&mut self) {
         let _ = self.set_visible(false);
-        unsafe { dd_input_view_release(self.pill_view()) };
     }
 }
