@@ -348,6 +348,13 @@ mod ime {
             y: *mut f64,
             height: *mut f64,
         );
+        fn dd_fixture_window_frame(
+            handle: *mut std::ffi::c_void,
+            x: *mut f64,
+            y: *mut f64,
+            width: *mut f64,
+            height: *mut f64,
+        );
         fn dd_fixture_first_rect_actual(
             handle: *mut std::ffi::c_void,
             location: i64,
@@ -355,8 +362,8 @@ mod ime {
             actual_location: *mut i64,
             actual_length: *mut i64,
         );
-        fn dd_fixture_begin_key(handle: *mut std::ffi::c_void);
-        fn dd_fixture_end_key(handle: *mut std::ffi::c_void);
+        fn dd_fixture_set_script(handle: *mut std::ffi::c_void, utf8: *const c_char);
+        fn dd_fixture_key(handle: *mut std::ffi::c_void, chars: *const c_char, key_code: u16);
         fn dd_fixture_set_draft(handle: *mut std::ffi::c_void, utf8: *const c_char);
         fn dd_fixture_draft(handle: *mut std::ffi::c_void, out: *mut c_char, out_size: usize);
     }
@@ -406,6 +413,15 @@ mod ime {
         unsafe { dd_fixture_command(handle, c.as_ptr()) };
     }
 
+    /// Drive the production keyDown: through the window's responder path, with
+    /// only the IME callbacks scripted per line ("insert:<text>", "newline").
+    fn key(handle: *mut std::ffi::c_void, script: &str) {
+        let script = CString::new(script).unwrap();
+        unsafe { dd_fixture_set_script(handle, script.as_ptr()) };
+        let chars = CString::new("\r").unwrap();
+        unsafe { dd_fixture_key(handle, chars.as_ptr(), 36) };
+    }
+
     #[test]
     fn composed_text_commits_as_one_draft_snapshot() {
         let v = view();
@@ -437,16 +453,24 @@ mod ime {
         mark(v, "ni", 2);
         pop(v);
         // One physical Return: the IME commits first, then forwards newline.
-        unsafe { dd_fixture_begin_key(v) };
-        insert(v, "你", None);
-        command(v, "insertNewline:");
-        unsafe { dd_fixture_end_key(v) };
-        let events = pop(v);
+        key(v, "insert:你\nnewline");
         assert_eq!(
-            events,
+            pop(v),
             vec![(1, "你".into()), (2, "".into())],
             "no ENTER event may be queued for the Return that committed"
         );
+        // The next Return, with no composition, is a real submit.
+        key(v, "newline");
+        assert_eq!(pop(v), vec![(3, "".into())]);
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn return_key_without_composition_submits_through_key_down() {
+        let v = view();
+        key(v, "newline");
+        assert_eq!(pop(v), vec![(3, "".into())]);
+        unsafe { dd_fixture_view_release(v) };
     }
 
     #[test]
@@ -533,12 +557,22 @@ mod ime {
     #[test]
     fn candidate_window_follows_the_caret_when_set() {
         let v = view();
+        let (mut wx, mut wy, mut ww, mut wh) = (0., 0., 0., 0.);
+        unsafe { dd_fixture_window_frame(v, &mut wx, &mut wy, &mut ww, &mut wh) };
+        assert!(
+            ww > 0. && wh > 0.,
+            "the fixture view must be attached to a window"
+        );
         let (mut x, mut y, mut height) = (0., 0., 0.);
         unsafe { dd_fixture_first_rect(v, &mut x, &mut y, &mut height) };
-        assert_eq!((x, y, height), (16., 4., 1.), "fallback without caret");
+        assert_eq!(
+            (x - wx, y - wy, height),
+            (16., 4., (wh - 8.).max(1.)),
+            "fallback without caret"
+        );
         unsafe { dd_fixture_set_caret(v, true, 120., 30., 18.) };
         unsafe { dd_fixture_first_rect(v, &mut x, &mut y, &mut height) };
-        assert_eq!((x, y, height), (120., 30., 18.));
+        assert_eq!((x - wx, y - wy, height), (120., 30., 18.));
         unsafe { dd_fixture_view_release(v) };
     }
 
