@@ -309,6 +309,9 @@ trait Surfaces {
     fn supports_confirmation(&self) -> bool {
         true
     }
+    fn handles_edit_escape(&self) -> bool {
+        false
+    }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
@@ -548,6 +551,11 @@ pub trait Overlay: Send + Sync {
     }
     fn is_visible_surface(&self) -> bool {
         self.supports_confirmation()
+    }
+    /// The editor consumes Escape itself while editing (cancel composition,
+    /// then leave the editor), so the controller must not also pause on it.
+    fn handles_edit_escape(&self) -> bool {
+        false
     }
     fn toggle_quick_panel(&self) {}
 

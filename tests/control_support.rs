@@ -81,6 +81,8 @@ pub struct Harness {
     pub trace: Mutex<Vec<&'static str>>,
     /// Simulates a headless/Noop overlay with no interactive surface.
     pub invisible_surface: AtomicBool,
+    /// Simulates an editor that consumes Escape itself while editing (macOS).
+    pub handles_edit_escape: AtomicBool,
 }
 
 pub fn config() -> ControlConfig {
@@ -282,6 +284,10 @@ impl Overlay for Harness {
 
     fn is_visible_surface(&self) -> bool {
         !self.invisible_surface.load(Ordering::Relaxed)
+    }
+
+    fn handles_edit_escape(&self) -> bool {
+        self.handles_edit_escape.load(Ordering::Relaxed)
     }
 
     fn present_reserved(

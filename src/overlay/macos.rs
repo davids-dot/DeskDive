@@ -195,6 +195,9 @@ impl Surfaces for Panels {
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
+    fn handles_edit_escape(&self) -> bool {
+        true
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         if self.displays.borrow().is_empty() {
             self.workspace()?;

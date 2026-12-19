@@ -510,14 +510,15 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
 }
 
 #[tokio::test]
-async fn single_escape_in_editing_leaves_the_cancel_to_the_overlay() {
+async fn single_escape_in_editing_is_left_to_the_editor() {
     let io = Arc::new(Harness::default());
+    io.handles_edit_escape.store(true, Ordering::Relaxed);
     let control = io.start().await;
     io.hud.push(OverlayEvent::BeginEdit);
     until_state(&control, SessionState::Editing).await;
-    // The overlay owns Escape while editing: it cancels composition first
-    // and only then emits CancelEdit. A separate physical Escape must not
-    // pause or clear the draft behind its back.
+    // The editor consumes Escape while editing (cancel composition first,
+    // then emit CancelEdit). A separate physical Escape must not pause or
+    // clear the draft behind its back.
     io.physical(key("Escape"));
     tokio::task::yield_now().await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Editing);
@@ -527,9 +528,9 @@ async fn single_escape_in_editing_leaves_the_cancel_to_the_overlay() {
 }
 
 #[tokio::test]
-async fn escape_in_editing_without_a_visible_surface_still_pauses() {
+async fn escape_in_editing_still_pauses_when_the_editor_does_not_consume_it() {
+    // X11 ignores modified Escape while editing; the session must still pause.
     let io = Arc::new(Harness::default());
-    io.invisible_surface.store(true, Ordering::Relaxed);
     let control = io.start().await;
     io.hud.push(OverlayEvent::BeginEdit);
     until_state(&control, SessionState::Editing).await;

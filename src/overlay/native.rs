@@ -156,6 +156,7 @@ pub struct NativeOverlay {
     events: Events,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     supports_confirmation: bool,
+    handles_edit_escape: bool,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -208,7 +209,7 @@ impl NativeOverlay {
         create: impl FnOnce() -> ResultOf<S> + Send + 'static,
         options: HudOptions,
     ) -> ResultOf<Self> {
-        type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool);
+        type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool, bool);
         let (ready, started) = mpsc::sync_channel::<ResultOf<Startup>>(1);
         let (tx, rx) = mpsc::channel::<Request>();
         let tx = Arc::new(tx);
@@ -229,6 +230,7 @@ impl NativeOverlay {
                 };
                 let waker = windows.waker();
                 let supports_confirmation = windows.supports_confirmation();
+                let handles_edit_escape = windows.handles_edit_escape();
                 let wake_pending = worker_state.wake_pending.clone();
                 let mut hud = Hud::with_options(windows, sink.clone(), options, worker_state);
                 if let Err(e) = platform::install(&mut hud.windows, weak.clone(), waker.clone()) {
@@ -250,7 +252,11 @@ impl NativeOverlay {
                 hud.chrome
                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
                 if ready
-                    .send(Ok((waker.clone(), supports_confirmation)))
+                    .send(Ok((
+                        waker.clone(),
+                        supports_confirmation,
+                        handles_edit_escape,
+                    )))
                     .is_err()
                 {
                     return;
@@ -325,13 +331,15 @@ impl NativeOverlay {
                 let _ = hud.windows.set_editing(false);
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
-        let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
+        let (waker, supports_confirmation, handles_edit_escape) =
+            started.recv().map_err(|_| closed())??;
         Ok(Self {
             requests: Some(tx),
             shared,
             events,
             waker,
             supports_confirmation,
+            handles_edit_escape,
             worker: Some(worker),
         })
     }
@@ -408,6 +416,10 @@ impl Overlay for NativeOverlay {
 
     fn is_visible_surface(&self) -> bool {
         true
+    }
+
+    fn handles_edit_escape(&self) -> bool {
+        self.handles_edit_escape
     }
 
     fn toggle_quick_panel(&self) {
