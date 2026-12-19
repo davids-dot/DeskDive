@@ -70,6 +70,8 @@ pub(super) enum UiInput {
     CardScroll(i32),
     TogglePanel,
     Text(String),
+    /// Input-method composition preview (not committed yet). Empty clears it.
+    Composing(String),
     Backspace,
     Enter,
     Escape,
@@ -511,6 +513,8 @@ struct Hud<S> {
     focused_editing: bool,
     // Local draft only. The accepted command lives in context.
     command: String,
+    /// Input-method composition preview shown after the draft.
+    marked: String,
     shared: Shared,
     context: HudContext,
     animation: Animation,
@@ -580,6 +584,7 @@ impl<S: Surfaces> Hud<S> {
             desired_editing: false,
             focused_editing: false,
             command: String::new(),
+            marked: String::new(),
             countdown: None,
             expired_presentation: None,
             last_panel_gen: Some(0),
@@ -1099,6 +1104,7 @@ impl<S: Surfaces> Hud<S> {
             self.desired_editing = scene.pill == PillState::Editing;
             if !self.desired_editing {
                 self.command.clear();
+                self.marked.clear();
             }
         }
         let now = Instant::now();
@@ -1179,8 +1185,13 @@ impl<S: Surfaces> Hud<S> {
                 state,
                 &mut self.renderer.fonts,
             )?;
+            let draft;
             let text = match state {
-                PillState::Editing => self.command.as_str(),
+                PillState::Editing if self.marked.is_empty() => self.command.as_str(),
+                PillState::Editing => {
+                    draft = format!("{}{}", self.command, self.marked);
+                    draft.as_str()
+                }
                 PillState::Listening => &self.animation.partial,
                 _ => "",
             };
@@ -1281,6 +1292,7 @@ impl<S: Surfaces> Hud<S> {
 
     fn finish_edit(&mut self) -> ResultOf<String> {
         self.desired_editing = false;
+        self.marked.clear();
         self.set_focus(false)?;
         Ok(std::mem::take(&mut self.command))
     }
@@ -1546,13 +1558,21 @@ impl<S: Surfaces> Hud<S> {
                 _ if self.desired_editing && !self.focused_editing => {}
                 UiInput::Text(s) if self.desired_editing => {
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
+                    self.marked.clear();
                     repaint = true;
+                }
+                UiInput::Composing(s) if self.desired_editing => {
+                    if self.marked != s {
+                        self.marked = s;
+                        repaint = true;
+                    }
                 }
                 UiInput::Backspace if self.desired_editing => {
                     self.command.pop();
                     repaint = true;
                 }
                 UiInput::Enter if self.desired_editing && !self.command.trim().is_empty() => {
+                    self.marked.clear();
                     let command = self.finish_edit()?;
                     self.emit(OverlayEvent::SubmitCommand(command))?;
                     repaint = true;

@@ -21,6 +21,9 @@ fn main() {
             .cargo_metadata(false)
             .compile("deskdive_capture_fixture");
         build.file(file).compile("deskdive_capture");
+        let input = "src/overlay/macos/input.m";
+        println!("cargo:rerun-if-changed={input}");
+        build.clone().file(input).compile("deskdive_input");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-arg=-fapple-link-rtlib");
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

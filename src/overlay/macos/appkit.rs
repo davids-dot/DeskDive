@@ -10,7 +10,7 @@ use core_graphics::{
         CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGPoint,
         CGRect, CGSize,
     },
-    event::{EventField, KeyCode},
+    event::EventField,
     sys::CGEventRef,
 };
 use std::{
@@ -44,7 +44,23 @@ unsafe extern "C" {
         implementation: *const c_void,
         types: *const c_char,
     ) -> ObjcBool;
+    fn dd_input_view_new() -> Id;
+    fn dd_input_view_release(view: Id);
+    fn dd_input_view_set_editing(view: Id, editing: ObjcBool);
+    fn dd_input_view_set_window_focus(view: Id);
+    fn dd_input_view_pop_event(view: Id, text: *mut *const c_char) -> i32;
 }
+
+// DDInputView is the pill's content view: an NSImageView subclass that also
+// implements NSTextInputClient, so input methods (Pinyin, Sogou, ...) can
+// compose text into the pill. The Objective-C implementation lives in
+// src/overlay/macos/input.m.
+const INPUT_NONE: i32 = 0;
+const INPUT_TEXT: i32 = 1;
+const INPUT_MARKED: i32 = 2;
+const INPUT_BACKSPACE: i32 = 3;
+const INPUT_ENTER: i32 = 4;
+const INPUT_ESCAPE: i32 = 5;
 
 #[repr(C)]
 #[derive(Default)]
@@ -214,9 +230,15 @@ impl Application {
                 msg!(self.0, c"sendEvent:", (), Id => e);
             }
             if let Some(w) = windows {
+                // sendEvent may have routed the key to the input method, which
+                // queues committed text synchronously.
+                if w.editing {
+                    w.drain_input();
+                }
                 w.sync_hover(crate::desktop::macos::current_pointer());
                 if w.visible && w.editing && msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
                     w.editing = false;
+                    dd_input_view_set_editing(w.pill_view(), NO);
                     w.events.push(UiInput::FocusLost);
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
@@ -390,14 +412,21 @@ fn require(value: Id, name: &str) -> Result<Id, OverlayError> {
 impl Bitmap {
     fn new(crop: Rect, frame: CGRect) -> Result<Self, OverlayError> {
         unsafe {
+            let view = msg!(msg!(class(c"NSImageView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
+            require(msg!(view, c"autorelease", Id), "NSImageView")?;
+            Self::with_view(view, crop, frame)
+        }
+    }
+
+    fn with_view(view: Id, crop: Rect, frame: CGRect) -> Result<Self, OverlayError> {
+        unsafe {
             let rep = require(rgba_bitmap(crop.width, crop.height), "NSBitmapImageRep")?;
             msg!(rep,c"setSize:",(),CGSize=>frame.size);
             let image = msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => frame.size);
             require(msg!(image, c"autorelease", Id), "NSImage")?;
             msg!(image, c"setCacheMode:", (), usize => 3); // NSImageCacheNever
             msg!(image, c"addRepresentation:", (), Id => rep);
-            let view = msg!(msg!(class(c"NSImageView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
-            require(msg!(view, c"autorelease", Id), "NSImageView")?;
+            msg!(view, c"setFrame:", (), CGRect => frame);
             msg!(view, c"setImageScaling:", (), usize => 1);
             msg!(view, c"setImage:", (), Id => image);
             Ok(Self {
@@ -470,6 +499,10 @@ struct Surface {
     bitmap: Option<Bitmap>,
     input: Option<InputShape>,
     ignoring: bool,
+    /// Pill only: the IME-capable content view, kept across moves.
+    input_view: Option<Id>,
+    /// Whether the last draw re-parented the input view (needs focus again).
+    view_replaced: bool,
 }
 impl Surface {
     fn hover(&mut self, cursor: Option<CGPoint>, dragging: bool) {
@@ -505,6 +538,15 @@ impl Surface {
         Some(rect(x, y, w, h))
     }
     fn new(pill: bool) -> Result<Self, OverlayError> {
+        let input_view = if pill {
+            let view = unsafe { dd_input_view_new() };
+            if view.is_null() {
+                return Err(OverlayError::Backend("DDInputView".into()));
+            }
+            Some(view)
+        } else {
+            None
+        };
         Ok(Self {
             window: Panel::new(false, pill)?,
             placement: None,
@@ -512,6 +554,8 @@ impl Surface {
             bitmap: None,
             input: None,
             ignoring: false,
+            input_view,
+            view_replaced: false,
         })
     }
     fn draw(
@@ -558,12 +602,24 @@ impl Surface {
         let moved = self
             .placement
             .is_none_or(|old| old.viewport != viewport || old.scale != scale);
+        self.view_replaced = false;
         if moved {
-            let bitmap = Bitmap::new(crop, rect(0., 0., frame.size.width, frame.size.height))?;
+            let bitmap = match self.input_view {
+                Some(view) => Bitmap::with_view(
+                    view,
+                    crop,
+                    rect(0., 0., frame.size.width, frame.size.height),
+                )?,
+                None => Bitmap::new(crop, rect(0., 0., frame.size.width, frame.size.height))?,
+            };
             bitmap.upload(area, pixels)?;
-            tracking(bitmap.view)?;
+            // A persistent IME view keeps its tracking area across moves.
+            if self.input_view.is_none() || self.bitmap.is_none() {
+                tracking(bitmap.view)?;
+            }
             self.window.place(frame, bitmap.view);
             self.bitmap = Some(bitmap);
+            self.view_replaced = true;
         } else if dirty && let Some(bitmap) = &self.bitmap {
             // Keep the tracking area stable through pulses and hover repaints.
             bitmap.upload(area, pixels)?;
@@ -727,6 +783,11 @@ impl Windows {
         Ok(())
     }
 
+    /// The pill's IME-capable content view, if one was created.
+    fn pill_view(&self) -> Id {
+        self.pill.input_view.unwrap_or(null_mut())
+    }
+
     pub(super) fn draw(&mut self, f: Frame) -> Result<(), OverlayError> {
         self.canvas(&f)?;
         let height = f.screens[0].points.size.height;
@@ -738,6 +799,14 @@ impl Windows {
             f.pill_dirty,
             f.pill_input,
         )?;
+        // Re-parenting the view (a move/resize) drops first-responder state;
+        // restore editing focus at once instead of waiting for the next key.
+        if self.editing && self.pill.view_replaced {
+            unsafe {
+                msg!(self.pill.window.0, c"makeKeyWindow", ());
+                dd_input_view_set_window_focus(self.pill_view());
+            }
+        }
         self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
@@ -812,9 +881,12 @@ impl Windows {
             if self.editing {
                 unsafe {
                     msg!(self.pill.window.0, c"makeKeyWindow", ());
+                    dd_input_view_set_editing(self.pill_view(), YES);
+                    dd_input_view_set_window_focus(self.pill_view());
                 }
             }
         } else {
+            unsafe { dd_input_view_set_editing(self.pill_view(), NO) };
             HUD.lock().unwrap().publish(None);
         }
         Ok(())
@@ -827,13 +899,41 @@ impl Windows {
                     if msg!(self.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
                         return Err(OverlayError::Backend("NSPanel.makeKeyWindow".into()));
                     }
+                    dd_input_view_set_editing(self.pill_view(), YES);
+                    dd_input_view_set_window_focus(self.pill_view());
                 } else {
+                    dd_input_view_set_editing(self.pill_view(), NO);
                     msg!(self.pill.window.0, c"resignKeyWindow", ());
                 }
             }
         }
         self.editing = editing;
         Ok(())
+    }
+
+    fn drain_input(&mut self) {
+        unsafe {
+            let view = self.pill_view();
+            loop {
+                let mut text: *const c_char = std::ptr::null();
+                match dd_input_view_pop_event(view, &mut text) {
+                    INPUT_NONE => break,
+                    INPUT_TEXT => {
+                        let s = text_to_string(text);
+                        if !s.is_empty() {
+                            self.events.push(UiInput::Text(s));
+                        }
+                    }
+                    INPUT_MARKED => {
+                        self.events.push(UiInput::Composing(text_to_string(text)));
+                    }
+                    INPUT_BACKSPACE => self.events.push(UiInput::Backspace),
+                    INPUT_ENTER => self.events.push(UiInput::Enter),
+                    INPUT_ESCAPE => self.events.push(UiInput::Escape),
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn handle(&mut self, event: Id) -> bool {
@@ -936,28 +1036,9 @@ impl Windows {
                         _ => UiInput::Motion(gx, gy),
                     }
                 }
-                10 if self.editing => match msg!(event, c"keyCode", u16) {
-                    KeyCode::DELETE => UiInput::Backspace,
-                    KeyCode::ESCAPE => UiInput::Escape,
-                    KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,
-                    _ => {
-                        let chars = msg!(event, c"characters", Id);
-                        let text = msg!(chars, c"UTF8String", *const c_char);
-                        if text.is_null() {
-                            return true;
-                        }
-                        let text = CStr::from_ptr(text).to_string_lossy();
-                        if text.is_empty()
-                            || text
-                                .chars()
-                                .any(|c| c.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&c))
-                        {
-                            return true;
-                        }
-                        UiInput::Text(text.into_owned())
-                    }
-                },
-
+                // Key events go through sendEvent to the pill's field editor
+                // (DDInputView), which speaks NSTextInputClient and queues the
+                // committed text for pump() to drain after dispatch.
                 _ => return false,
             };
             self.events.push(input);
@@ -965,8 +1046,16 @@ impl Windows {
         }
     }
 }
+fn text_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
+
 impl Drop for Windows {
     fn drop(&mut self) {
         let _ = self.set_visible(false);
+        unsafe { dd_input_view_release(self.pill_view()) };
     }
 }

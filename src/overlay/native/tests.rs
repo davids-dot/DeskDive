@@ -253,6 +253,30 @@ fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
 }
 
 #[test]
+fn input_method_composition_preview_is_not_submitted() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Text("打".into()),
+        UiInput::Composing("zi".into()),
+        UiInput::Composing("字".into()),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "打");
+    assert_eq!(hud.marked, "字");
+    assert!(events.next().now_or_never().is_none());
+    // Selecting a candidate commits the composition and clears the preview.
+    hud.windows.inputs = vec![UiInput::Text("字".into()), UiInput::Enter];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::SubmitCommand("打字".into())
+    );
+    assert!(hud.marked.is_empty());
+}
+
+#[test]
 fn leaving_the_editor_notifies_control_without_submitting_a_draft() {
     for exit in [UiInput::FocusLost, UiInput::Escape] {
         let mut hud = Hud::new(TestSurfaces::default(), Events::default());
