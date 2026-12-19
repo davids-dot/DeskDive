@@ -357,6 +357,8 @@ mod ime {
         );
         fn dd_fixture_begin_key(handle: *mut std::ffi::c_void);
         fn dd_fixture_end_key(handle: *mut std::ffi::c_void);
+        fn dd_fixture_set_draft(handle: *mut std::ffi::c_void, utf8: *const c_char);
+        fn dd_fixture_draft(handle: *mut std::ffi::c_void, out: *mut c_char, out_size: usize);
     }
 
     const NO_RANGE: usize = usize::MAX;
@@ -609,6 +611,32 @@ mod ime {
         unsafe { dd_fixture_view_set_editing(v, false) };
         assert!(!unsafe { dd_fixture_has_marked(v) });
         assert!(pop(v).is_empty());
+        unsafe { dd_fixture_view_release(v) };
+    }
+
+    #[test]
+    fn re_seeded_draft_survives_hide_and_restore() {
+        let v = view();
+        insert(v, "abc", None);
+        let _ = pop(v);
+        // A temporary hide clears the native draft; focus returns with the
+        // Rust draft re-seeded, so the next key extends instead of replacing.
+        unsafe { dd_fixture_view_set_editing(v, false) };
+        let c = CString::new("abc").unwrap();
+        unsafe { dd_fixture_set_draft(v, c.as_ptr()) };
+        unsafe { dd_fixture_view_set_editing(v, true) };
+        mark(v, "d", 1);
+        insert(v, "d", None);
+        assert_eq!(
+            pop(v),
+            vec![(2, "d".into()), (1, "abcd".into()), (2, "".into())]
+        );
+        let mut out = [0i8; 32];
+        unsafe { dd_fixture_draft(v, out.as_mut_ptr(), 32) };
+        assert_eq!(
+            unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy(),
+            "abcd"
+        );
         unsafe { dd_fixture_view_release(v) };
     }
 }

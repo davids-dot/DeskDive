@@ -913,6 +913,9 @@ impl<S: Surfaces> Hud<S> {
 
     fn set_focus(&mut self, editing: bool) -> ResultOf<()> {
         if self.focused_editing != editing {
+            if editing {
+                self.windows.sync_edit_draft(&self.command)?;
+            }
             self.windows.set_editing(editing)?;
             self.focused_editing = editing;
         }
@@ -923,6 +926,9 @@ impl<S: Surfaces> Hud<S> {
         if self.hidden == 0 && (self.mapped || self.pending_remap) {
             self.set_focus(false)?;
             self.set_mapped(false)?;
+            // The native editor drops its composition preview when focus
+            // leaves; a preview cannot survive the hide either.
+            self.marked.clear();
         }
         self.hidden += 1;
         Ok(())

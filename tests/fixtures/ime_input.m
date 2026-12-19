@@ -15,6 +15,7 @@
 #define dd_input_view_release dd_fixture_view_release
 #define dd_input_view_set_caret dd_fixture_view_set_caret
 #define dd_input_view_set_editing dd_fixture_view_set_editing
+#define dd_input_view_set_draft dd_fixture_view_set_draft
 #define dd_input_view_set_window_focus dd_fixture_view_set_window_focus
 #define dd_input_view_pop_event dd_fixture_view_pop_event
 #include "../../src/overlay/macos/input.m"
@@ -112,4 +113,17 @@ void dd_fixture_begin_key(void *view) {
 
 void dd_fixture_end_key(void *view) {
     [(__bridge DDInputView *)view setComposingAtKeyDown:NO];
+}
+
+void dd_fixture_set_draft(void *view, const char *utf8) {
+    dd_input_view_set_draft(view, utf8);
+}
+
+void dd_fixture_draft(void *view, char *out, size_t out_size) {
+    NSString *draft = [(__bridge DDInputView *)view draft];
+    const char *utf8 = draft ? draft.UTF8String : "";
+    if (out && out_size > 0) {
+        strncpy(out, utf8 ? utf8 : "", out_size - 1);
+        out[out_size - 1] = '\0';
+    }
 }

@@ -312,6 +312,10 @@ trait Surfaces {
     fn handles_edit_escape(&self) -> bool {
         false
     }
+    /// Re-seed a native editor whose draft was cleared by a temporary hide.
+    fn sync_edit_draft(&mut self, _draft: &str) -> ResultOf<()> {
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())

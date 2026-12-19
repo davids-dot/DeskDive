@@ -338,6 +338,11 @@ impl Surfaces for Panels {
         self.call(move |windows| windows.set_editing(editing))
     }
 
+    fn sync_edit_draft(&mut self, draft: &str) -> ResultOf<()> {
+        let draft = draft.to_owned();
+        self.call(move |windows| windows.set_input_draft(&draft))
+    }
+
     fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {
         self.call(|windows| Ok(std::mem::take(&mut windows.events)))
     }

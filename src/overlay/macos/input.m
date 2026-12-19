@@ -339,6 +339,15 @@ void dd_input_view_set_editing(void *handle, bool editing) {
     }
 }
 
+void dd_input_view_set_draft(void *handle, const char *utf8) {
+    if (!handle) return;
+    DDInputView *view = (__bridge DDInputView *)handle;
+    NSString *text = utf8 ? [NSString stringWithUTF8String:utf8] : @"";
+    if (![view.draft isEqualToString:text]) {
+        view.draft = [NSMutableString stringWithString:text ?: @""];
+    }
+}
+
 void dd_input_view_set_window_focus(void *handle) {
     if (!handle) return;
     DDInputView *view = (__bridge DDInputView *)handle;

@@ -48,6 +48,7 @@ struct TestSurfaces {
     canvas: Option<Pixmap>,
     pill_bounds: Option<Rect>,
     canvas_reset: bool,
+    synced_drafts: Vec<String>,
 }
 
 impl Surfaces for TestSurfaces {
@@ -136,6 +137,10 @@ impl Surfaces for TestSurfaces {
             return Err(OverlayError::Backend("BadWindow".into()));
         }
         self.editing = editing;
+        Ok(())
+    }
+    fn sync_edit_draft(&mut self, draft: &str) -> ResultOf<()> {
+        self.synced_drafts.push(draft.to_owned());
         Ok(())
     }
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
@@ -369,6 +374,33 @@ fn capture_barrier_defers_mapping_until_the_outermost_restore() {
     hud.present(scene(PillState::Running), true).unwrap();
     hud.request(Command::Restore).unwrap();
     assert!(hud.windows.visible && !hud.windows.editing);
+}
+
+#[test]
+fn hide_and_restore_re_seed_the_editor_draft_and_drop_the_composition() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("abc".into()),
+        UiInput::Composing("ni".into()),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "abc");
+    assert_eq!(hud.marked, "ni");
+    assert_eq!(hud.windows.synced_drafts, vec!["".to_owned()]);
+
+    hud.request(Command::Hide).unwrap();
+    assert!(
+        hud.marked.is_empty(),
+        "a composition cannot survive the hide"
+    );
+    hud.request(Command::Restore).unwrap();
+    assert_eq!(hud.command, "abc");
+    assert_eq!(
+        hud.windows.synced_drafts.last().map(String::as_str),
+        Some("abc"),
+        "the native draft must be re-seeded before focus returns"
+    );
 }
 
 #[test]

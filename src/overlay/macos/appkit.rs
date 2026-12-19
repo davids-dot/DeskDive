@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn dd_input_view_new() -> Id;
     fn dd_input_view_release(view: Id);
     fn dd_input_view_set_editing(view: Id, editing: bool);
+    fn dd_input_view_set_draft(view: Id, utf8: *const c_char);
     fn dd_input_view_set_window_focus(view: Id);
     fn dd_input_view_set_caret(view: Id, present: bool, x: f64, y_from_bottom: f64, height: f64);
     fn dd_input_view_pop_event(view: Id, text: *mut *const c_char) -> i32;
@@ -948,6 +949,14 @@ impl Windows {
             }
         }
         self.editing = editing;
+        Ok(())
+    }
+
+    /// Re-seed the native editor after a hide/restore cycle cleared it.
+    pub(super) fn set_input_draft(&mut self, draft: &str) -> Result<(), OverlayError> {
+        let text =
+            std::ffi::CString::new(draft).map_err(|_| OverlayError::Backend("draft NUL".into()))?;
+        unsafe { dd_input_view_set_draft(self.pill_view(), text.as_ptr()) };
         Ok(())
     }
 
